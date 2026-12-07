@@ -1,0 +1,284 @@
+# Analysis-ready data: City, Date, Year, Time, Admissions, Temp, RH, DOW,
+# Holiday, GDP, HD and source-window exposures, e.g. Energy_Lag0/Energy_Lag03.
+# Time is calendar time in days; all concentrations are in ug/m3.
+# The boundary file contains the same study cities, identified by City.
+# No data preparation or file export is performed.
+
+suppressPackageStartupMessages({
+  library(mgcv)
+  library(metafor)
+  library(mixmeta)
+  library(dlnm)
+  library(splines)
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(patchwork)
+  library(sf)
+})
+
+# 1. Shared inputs and settings
+data <- read.csv("path/to/analysis_data.csv", stringsAsFactors = FALSE)
+boundaries <- st_read("path/to/city_boundaries.gpkg", quiet = TRUE)
+years <- 2014:2017
+sources <- c("Total", "Energy", "Industry", "Residential", "Transportation",
+             "ASOA", "Agriculture", "Other")
+windows <- c(paste0("Lag", 0:7), "Lag01", "Lag02", "Lag03")
+forest_windows <- c(paste0("Lag", 0:3), "Lag01", "Lag02", "Lag03")
+time_df <- 7 * length(years)
+temp_df <- 6
+rh_df <- 3
+exposures <- as.vector(outer(sources, windows, paste, sep = "_"))
+required <- c("City", "Date", "Year", "Time", "Admissions", "Temp", "RH",
+              "DOW", "Holiday", "GDP", "HD", exposures)
+stopifnot(all(required %in% names(data)), nrow(data) > 0,
+          !anyNA(data[c("City", "Date", "Year")]),
+          !anyDuplicated(data[c("City", "Date")]), all(data$Year %in% years),
+          "City" %in% names(boundaries), setequal(boundaries$City, data$City))
+cities <- split(seq_len(nrow(data)), data$City)
+stopifnot(all(vapply(cities, function(i) {
+  d <- data[i, ]
+  all(is.finite(d$GDP), is.finite(d$HD)) &&
+    length(unique(d$GDP)) == 1L && length(unique(d$HD)) == 1L
+}, logical(1))))
+
+fit_city <- function(d, term) {
+  formula <- as.formula(paste(
+    "Admissions ~", term,
+    "+ ns(Time, time_df) + ns(Temp, temp_df) + ns(RH, rh_df)",
+    "+ factor(DOW) + factor(Holiday)"
+  ))
+  fit <- mgcv::gam(formula, data = d, family = quasipoisson(link = "log"),
+                   na.action = na.omit, control = gam.control(maxit = 1000))
+  if (!isTRUE(fit$converged)) stop("First-stage model did not converge.")
+  terms <- if (term == "Basis") grep("^Basis", names(coef(fit)), value = TRUE) else term
+  beta <- coef(fit)[terms]
+  covariance <- vcov(fit)[terms, terms, drop = FALSE]
+  if (any(!is.finite(beta)) || any(!is.finite(covariance))) stop("Invalid model estimates.")
+  list(beta = beta, covariance = covariance)
+}
+
+# 2. Linear models, effect conversion and FDR
+run_linear <- function(data, cities) {
+  results <- lapply(sources, function(source) {
+    bind_rows(lapply(windows, function(window) {
+      exposure <- paste(source, window, sep = "_")
+      first_stage <- bind_rows(lapply(cities, function(i) {
+        d <- data[i, ]
+        fit <- fit_city(d, exposure)
+        data.frame(Beta = as.numeric(fit$beta), SE = sqrt(fit$covariance[1, 1]),
+                   GDP = d$GDP[1], HD = d$HD[1])
+      }))
+      meta <- metafor::rma(yi = Beta, sei = SE, mods = ~ GDP + HD,
+                           data = first_stage, method = "REML",
+                           control = list(maxiter = 1000))
+      data.frame(Source = source, Window = window,
+                 Beta = as.numeric(coef(meta)[1]), SE = meta$se[1],
+                 Lower = meta$ci.lb[1], Upper = meta$ci.ub[1], P = meta$pval[1],
+                 IQR = IQR(data[[exposure]], na.rm = TRUE))
+    }))
+  }) %>% bind_rows()
+  results <- results %>% mutate(
+    Estimate10 = 100 * expm1(Beta * 10),
+    Lower10 = 100 * expm1(Lower * 10), Upper10 = 100 * expm1(Upper * 10),
+    EstimateIQR = 100 * expm1(Beta * IQR),
+    LowerIQR = 100 * expm1(Lower * IQR), UpperIQR = 100 * expm1(Upper * IQR)
+  )
+  results$FDR <- p.adjust(results$P, method = "BH")
+  results
+}
+
+# 3. Forest plot
+make_forest <- function(linear) {
+  d <- linear %>% filter(Window %in% forest_windows) %>%
+    select(Source, Window, matches("^(Estimate|Lower|Upper)(10|IQR)$")) %>%
+    pivot_longer(-c(Source, Window), names_to = c(".value", "Scale"),
+                 names_pattern = "(Estimate|Lower|Upper)(10|IQR)") %>%
+    mutate(Source = factor(Source, levels = sources),
+           Window = factor(Window, levels = rev(forest_windows)),
+           Scale = recode(Scale, "10" = "Per 10 ug/m3 increase", "IQR" = "Per IQR increase"))
+  ggplot(d, aes(Window, Estimate, colour = Scale)) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
+    geom_errorbar(aes(ymin = Lower, ymax = Upper), width = 0.2,
+                  position = position_dodge(0.5)) +
+    geom_point(aes(shape = Scale), size = 2, position = position_dodge(0.5)) +
+    facet_wrap(~ Source, ncol = 2, scales = "free_y") + coord_flip() +
+    scale_colour_manual(values = c("#0072B2", "#D55E00")) +
+    scale_y_continuous(labels = function(x) sprintf("%.1f", x)) +
+    labs(x = NULL, y = "Change in pneumonia hospital admissions (%)", colour = NULL, shape = NULL) +
+    theme_bw(base_size = 12) + theme(legend.position = "bottom", panel.grid.minor = element_blank())
+}
+
+# 4. Exposure-response curves and joint Wald tests
+wald_test <- function(beta, covariance, basis, grid) {
+  direction <- qr.solve(cbind(1, predict(basis, newx = grid)), grid)[-1]
+  rotation <- qr.Q(qr(matrix(direction, ncol = 1)), complete = TRUE)
+  contrast <- t(rotation[, -1, drop = FALSE])
+  difference <- contrast %*% beta
+  variance <- contrast %*% covariance %*% t(contrast)
+  statistic <- as.numeric(crossprod(difference, solve(variance, difference)))
+  data.frame(Wald = statistic, DF = nrow(contrast),
+             P = pchisq(statistic, nrow(contrast), lower.tail = FALSE))
+}
+
+run_er <- function(data, cities) {
+  results <- lapply(sources, function(source) {
+    x <- data[[paste(source, "Lag03", sep = "_")]]
+    basis <- ns(x, knots = quantile(x, c(0.25, 0.75), na.rm = TRUE, names = FALSE))
+    first_stage <- lapply(cities, function(i) {
+      d <- data[i, ]
+      d$Basis <- basis[i, , drop = FALSE]
+      fit <- fit_city(d, "Basis")
+      list(beta = fit$beta, covariance = fit$covariance, GDP = d$GDP[1], HD = d$HD[1])
+    })
+    coefficients <- do.call(rbind, lapply(first_stage, function(z) z$beta))
+    covariances <- lapply(first_stage, function(z) z$covariance)
+    meta_data <- bind_rows(lapply(first_stage, function(z) data.frame(GDP = z$GDP, HD = z$HD)))
+    meta <- mixmeta::mixmeta(coefficients ~ GDP + HD, S = covariances, data = meta_data,
+                             method = "reml", bscov = "unstr", control = list(maxiter = 1000))
+    if (!is.null(meta$converged) && !isTRUE(meta$converged)) stop("E-R model did not converge.")
+    beta <- as.numeric(coef(meta, format = "matrix")[1, ])
+    index <- seq_len(ncol(basis))
+    covariance <- vcov(meta)[index, index, drop = FALSE]
+    x <- x[is.finite(x)]
+    grid <- sort(unique(c(seq(min(x), max(x), length.out = 200), median(x))))
+    prediction_basis <- onebasis(x, fun = "ns", knots = attr(basis, "knots"))
+    prediction <- crosspred(prediction_basis, coef = beta, vcov = covariance,
+                             model.link = "log", at = grid, cen = median(x))
+    curve <- data.frame(Source = source, Exposure = as.numeric(prediction$predvar),
+                        Reference = median(x), Estimate = 100 * (as.numeric(prediction$allRRfit) - 1),
+                        Lower = 100 * (as.numeric(prediction$allRRlow) - 1),
+                        Upper = 100 * (as.numeric(prediction$allRRhigh) - 1))
+    test <- data.frame(Source = source, wald_test(beta, covariance, basis, grid))
+    density <- stats::density(x, from = min(x), to = max(x), n = 512)
+    distribution <- data.frame(Source = source, Exposure = density$x, Density = density$y)
+    q <- quantile(x, c(0.25, 0.5, 0.75), names = FALSE)
+    spread <- q[3] - q[1]
+    box <- data.frame(Source = source, Lower = min(x[x >= q[1] - 1.5 * spread]),
+                      Q1 = q[1], Median = q[2], Q3 = q[3], Upper = max(x[x <= q[3] + 1.5 * spread]))
+    p <- if (test$P < 0.001) "P < 0.001" else sprintf("P = %.3f", test$P)
+    upper <- ggplot(curve, aes(Exposure, Estimate)) +
+      geom_ribbon(aes(ymin = Lower, ymax = Upper), fill = "#C8D4D9") +
+      geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
+      geom_line(colour = "#4B6575", linewidth = 0.7) +
+      scale_x_continuous(limits = range(x), expand = expansion(mult = 0)) +
+      labs(title = source, subtitle = paste("Nonlinearity:", p), x = NULL, y = "Change (%)") +
+      theme_bw(base_size = 11) +
+      theme(axis.text.x = element_blank(), axis.ticks.x = element_blank(), panel.grid.minor = element_blank())
+    height <- max(distribution$Density)
+    lower <- ggplot(distribution, aes(Exposure, Density)) +
+      geom_area(fill = "#C8D4D9") + geom_line(colour = "#91A7B2", linewidth = 0.4) +
+      annotate("segment", x = box$Lower, xend = box$Upper,
+               y = -0.15 * height, yend = -0.15 * height, colour = "#91A7B2") +
+      annotate("rect", xmin = box$Q1, xmax = box$Q3, ymin = -0.23 * height,
+               ymax = -0.07 * height, fill = "#C8D4D9", colour = "#91A7B2") +
+      annotate("segment", x = box$Median, xend = box$Median,
+               y = -0.23 * height, yend = -0.07 * height, colour = "#4B6575") +
+      scale_x_continuous(limits = range(x), expand = expansion(mult = 0)) +
+      scale_y_continuous(breaks = NULL) +
+      labs(x = expression(PM[2.5]~(mu*g/m^3)), y = "Density") +
+      theme_bw(base_size = 11) + theme(panel.grid = element_blank())
+    list(Curve = curve, Test = test, Density = distribution, Box = box,
+         Plot = (upper / lower) + plot_layout(heights = c(3, 1)))
+  })
+  list(Curves = bind_rows(lapply(results, function(z) z$Curve)),
+       Tests = bind_rows(lapply(results, function(z) z$Test)),
+       Density = bind_rows(lapply(results, function(z) z$Density)),
+       Box = bind_rows(lapply(results, function(z) z$Box)),
+       Plot = wrap_plots(lapply(results, function(z) z$Plot), ncol = 4) +
+         plot_annotation(caption = "Curves are referenced to source-specific median concentrations."))
+}
+
+# 5. Annual AF/AN, changes and trend plot; AF/AN are not summed across sources
+sum_observed <- function(x) if (all(is.na(x))) NA_real_ else sum(x, na.rm = TRUE)
+
+run_burden <- function(data, estimates) {
+  daily <- data %>% select(City, Date, Year, Admissions, all_of(paste0(sources, "_Lag03"))) %>%
+    pivot_longer(ends_with("_Lag03"), names_to = "Source", names_pattern = "(.*)_Lag03",
+                 values_to = "Exposure") %>% left_join(estimates, by = "Source") %>%
+    mutate(AF = -expm1(-Beta * Exposure), AN = AF * Admissions)
+  summarise_burden <- function(groups) {
+    daily %>% group_by(across(all_of(groups))) %>%
+      summarise(Concentration = mean(Exposure, na.rm = TRUE),
+                Admissions = sum_observed(Admissions), AN = sum_observed(AN), .groups = "drop") %>%
+      mutate(AF = if_else(Admissions > 0, 100 * AN / Admissions, NA_real_))
+  }
+  annual <- summarise_burden(c("Source", "Year"))
+  city_annual <- summarise_burden(c("City", "Source", "Year")) %>% complete(City, Source, Year = years)
+  changes <- annual %>% select(Source, Year, AF) %>% complete(Source, Year = years) %>%
+    pivot_wider(names_from = Year, values_from = AF, names_prefix = "AF_") %>%
+    mutate(Absolute = AF_2014 - AF_2017,
+           Relative = if_else(AF_2014 != 0, 100 * Absolute / AF_2014, NA_real_))
+  plot <- ggplot(annual, aes(Year, AF)) +
+    geom_line(colour = "#4B6575", linewidth = 0.7) + geom_point(colour = "#4B6575", size = 2) +
+    facet_wrap(vars(factor(Source, levels = sources)), ncol = 4, scales = "free_y") +
+    scale_x_continuous(breaks = years) + labs(x = "Year", y = "Attributable fraction (%)") +
+    theme_bw(base_size = 11) + theme(panel.grid.minor = element_blank())
+  list(Annual = annual, Changes = changes, CityAnnual = city_annual, Plot = plot)
+}
+
+# 6. Cumulative reductions; each coefficient limit is applied to the full sum
+theil_sen <- function(year, concentration) {
+  valid <- is.finite(year) & is.finite(concentration)
+  year <- year[valid]
+  concentration <- concentration[valid]
+  if (length(year) < 2L) return(NA_real_)
+  pairs <- combn(seq_along(year), 2)
+  median((concentration[pairs[2, ]] - concentration[pairs[1, ]]) /
+           (year[pairs[2, ]] - year[pairs[1, ]]))
+}
+
+run_reductions <- function(data, estimates, annual) {
+  admissions <- data %>% group_by(Year) %>%
+    summarise(Admissions = sum_observed(Admissions), .groups = "drop")
+  results <- bind_rows(lapply(sources, function(source) {
+    d <- annual[annual$Source == source, ]
+    b <- estimates[estimates$Source == source, ]
+    slope <- theil_sen(d$Year, d$Concentration)
+    decline <- -slope
+    counts <- admissions$Admissions[match(2015:2017, admissions$Year)]
+    cumulative <- function(beta) sum(expm1(beta * decline * (1:3)) * counts)
+    limits <- c(cumulative(b$Lower), cumulative(b$Upper))
+    data.frame(Source = source, Slope = slope, Decline = decline,
+               Estimate = cumulative(b$Beta), Lower = min(limits), Upper = max(limits))
+  }))
+  plot <- ggplot(results, aes(factor(Source, levels = sources), Estimate)) +
+    geom_hline(yintercept = 0, colour = "grey60", linetype = "dashed") +
+    geom_col(fill = "#91A7B2", width = 0.7) +
+    geom_errorbar(aes(ymin = Lower, ymax = Upper), width = 0.2) +
+    labs(x = NULL, y = "Estimated reduction in hospital admissions, 2015-2017") +
+    theme_bw(base_size = 11) + theme(axis.text.x = element_text(angle = 40, hjust = 1))
+  list(Results = results, Plot = plot)
+}
+
+# 7. Spatial changes: 2014 minus 2017; AF changes are percentage points
+make_maps <- function(boundaries, city_annual) {
+  changes <- city_annual %>% filter(Year %in% c(2014, 2017)) %>%
+    select(City, Source, Year, Concentration, AF) %>%
+    pivot_wider(names_from = Year, values_from = c(Concentration, AF)) %>%
+    mutate(Concentration = Concentration_2014 - Concentration_2017, AF = AF_2014 - AF_2017)
+  map_data <- left_join(boundaries, changes, by = "City")
+  make_map <- function(variable, label) {
+    ggplot(map_data) +
+      geom_sf(aes(fill = .data[[variable]]), colour = "white", linewidth = 0.1) +
+      facet_wrap(vars(factor(Source, levels = sources)), ncol = 4) +
+      scale_fill_gradient2(low = "#0072B2", mid = "white", high = "#D55E00",
+                           midpoint = 0, na.value = "grey85") +
+      labs(fill = label, caption = "2014 minus 2017") +
+      theme_void(base_size = 11) + theme(legend.position = "bottom")
+  }
+  list(Changes = changes,
+       Concentration = make_map("Concentration", expression(Delta~PM[2.5]~(mu*g/m^3))),
+       AF = make_map("AF", "AF reduction (percentage points)"))
+}
+
+linear <- run_linear(data, cities)
+forest <- make_forest(linear)
+er <- run_er(data, cities)
+estimates <- linear %>% filter(Window == "Lag03") %>% select(Source, Beta, Lower, Upper)
+burden <- run_burden(data, estimates)
+reductions <- run_reductions(data, estimates, burden$Annual)
+maps <- make_maps(boundaries, burden$CityAnnual)
+plots <- list(Forest = forest, ER = er$Plot, AnnualAF = burden$Plot,
+              Reductions = reductions$Plot, Concentration = maps$Concentration, AF = maps$AF)
+if (interactive()) invisible(lapply(plots, print))
