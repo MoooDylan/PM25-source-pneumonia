@@ -1,8 +1,3 @@
-# Analysis-ready data: City, Date, Year, Time, Admissions, Temp, RH, DOW,
-# Holiday, GDP, HD and source-window exposures, e.g. Energy_Lag0/Energy_Lag03.
-# Time is calendar time in days; all concentrations are in ug/m3.
-# The boundary file contains the same study cities, identified by City.
-# No data preparation or file export is performed.
 
 suppressPackageStartupMessages({
   library(mgcv)
